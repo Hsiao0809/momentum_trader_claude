@@ -547,6 +547,10 @@ const CFG = {
   // 個幣震盪閘門：訊號標的自身最近 96 小時 1H 收盤的 efficiency ratio（|淨變動| / 路徑長）< 此值
   // ＝該幣在震盪區間內來回，不追動能進場。0 = 關閉。依據與代價見 90-POSTMORTEM §11（worker 同名設定）。
   chopGateER: 0.2,
+  // 停用的策略（訊號照樣顯示、但不進場）。預設停「急拉回檔確認」：訊號後 24h 平均相對大盤 -3.5%（t=-5.3）、
+  // Binance 2025-12~2026-08 全市場 582 筆 -0.197R（t=-3.8、四個季度全負），停掉後 Binance／Gate／xyz 三樣本總 R 都變好。
+  // ⚠️ 反方證據：實盤 67 筆平均為正（樣本小，±0.2R 內）。設 [] 即恢復。見 90-POSTMORTEM §12。
+  disabledStrategies: ['impulse_pullback_reclaim'],
   // 動能熄火出場：已過 be 減倉、連續 N 根 15m 收盤未創新高(多)/新低(空)→了結剩餘。
   // ATR≥momentumMinAtr% 的高波動標的用 momentumStallBars(8)；低波動慢磨標的(股票代幣)改用較長的
   // momentumLowAtrStallBars，而非完全豁免——原本的豁免讓 PEPE 這類標的停滯 106 根仍不出場、峰值 +13.7% 一路吐回。
@@ -1570,6 +1574,7 @@ async function scanSignals(){
             }
           } catch(e) { console.warn('chop ER', t.symbol, e); }
         }
+        if(sig && strategyDisabled(sig.strategyKey)) sig.reasons = ['策略已停用，不進場', ...(sig.reasons || [])];
         if(sig) signals.push(sig);
       } catch(e) {
         console.warn(t.symbol, e);
@@ -1716,6 +1721,10 @@ function efficiencyRatio(closes){
   for(let k=1;k<h.length;k++) path += Math.abs(h[k] - h[k-1]);
   return path > 0 ? Math.abs(h[h.length-1] - h[0]) / path : 0;
 }
+// 停用策略（雙實作：worker 同名函式；見 CFG.disabledStrategies）
+function strategyDisabled(key, cfg=CFG){
+  return Array.isArray(cfg?.disabledStrategies) && cfg.disabledStrategies.includes(key);
+}
 function chopBlocked(er, cfg=CFG){
   const th = Number(cfg?.chopGateER || 0);
   return th > 0 && er != null && Number.isFinite(Number(er)) && Number(er) < th;
@@ -1798,7 +1807,7 @@ async function runBacktest(){
         if(barTime < end - days*24*60*60*1000){ i++; continue; }
         const riskOff = btcRiskOff(btc.filter(k => kTime(k) <= barTime));
         const sig = evaluateSignal(t.symbol, rows.slice(0, i + 1), t.quoteVolumeFloat, barTime, riskOff, minScore);
-        if(sig && sig.score >= minScore && !chopBlocked(erFrom15mRows(rows, i))){
+        if(sig && sig.score >= minScore && !strategyDisabled(sig.strategyKey) && !chopBlocked(erFrom15mRows(rows, i))){
           const trade = simulateTrade(t.symbol, sig.strategyKey, sig.score, rows, i + 1, CFG.initialEquity);
           if(trade){ trade.quoteVolume = t.quoteVolumeFloat; candidates.push(trade); i = Math.max(i + 1, findIndex(rows, trade.exitTime) + CFG.cooldownBars); continue; }
         }
@@ -1891,6 +1900,7 @@ async function paperTick(){
       && !stoppedRecent.has(sig.symbol)
       && !repeatLossBlocked(state.trades, sig.symbol, nowMs())
       && !chopBlocked(sig.metrics?.er96)
+      && !strategyDisabled(sig.strategyKey)
       && sig.score >= CFG.paperMinScore
       && !(sig.strategyKey === 'narrative_momentum' && sig.score < CFG.paperMinScore + 8));
   const latestResults = await Promise.allSettled(candidates.map(async sig => [

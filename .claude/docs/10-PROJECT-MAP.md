@@ -25,6 +25,7 @@
 | `npm run deploy` / `worker:deploy` / `deploy:all` | 部署（**需要 Cloudflare 憑證，模型不要主動執行**，交給使用者） |
 | `npm run worker:tail` | 看線上 worker log（需憑證） |
 | `node scripts/fetch-okx-candles.mjs [days] [universe]` | 抓 OKX 真實 K 線到 `scripts/.cache/`（不進 git），供回測用 |
+| `node scripts/backtest-live-universe.mjs fetch` / `run [--patch OLD NEW]` / `fidelity state.json` | **評估策略改動優先用這個**：Gate 全市場、時點正確的 universe，與實盤相關 0.87–0.89。不含 xyz、手續費 |
 | `node scripts/backtest-strategies.mjs [--patch OLD NEW]` | 對 `momentum_trader_claude.html` 的真實策略邏輯跑回測；用法見 `.claude/docs/70-STRATEGY-PLAYBOOK.md` |
 
 沒有測試、沒有 linter。邏輯正確性靠 `.claude/docs/30-JUDGMENT.md` 的檢查表與 fresh-context 驗收。
@@ -33,7 +34,7 @@
 
 以下函式在 **兩個檔案各有一份**，同名不同源（HTML 吃 Binance K 線格式、worker 吃正規化後的 OKX/Gate K 線）。改策略邏輯時，先在兩檔各 grep 一次，決定改一邊還是兩邊，並在回覆中明說理由：
 
-`evaluateSignal`、`scanSignals`、`buildRisk`、`earlyProtectLevels`、`repeatLossBlocked`、`efficiencyRatio`/`chopBlocked`（震盪閘門）、`effectiveStopFor`、`stopReasonFor`、`stopAtBarOpen`、`positionSize`、`closePosition`、`takeBreakEvenPartial`、`takeTP1`、`updatePositions`、`atrPct`、`btcRiskOff`、`strategyKey`、`sideForStrategy`、`closedKlines`、`rangePosition`、`kHigh`/`kLow`/`kClose`/`kVol`/`kTime`、`ema`/`mean`/`median`、`pct`/`safeDiv`/`clamp`
+`evaluateSignal`、`scanSignals`、`buildRisk`、`earlyProtectLevels`、`repeatLossBlocked`、`efficiencyRatio`/`chopBlocked`（震盪閘門）、`strategyDisabled`（停用策略）、`effectiveStopFor`、`stopReasonFor`、`stopAtBarOpen`、`positionSize`、`closePosition`、`takeBreakEvenPartial`、`takeTP1`、`updatePositions`、`atrPct`、`btcRiskOff`、`strategyKey`、`sideForStrategy`、`closedKlines`、`rangePosition`、`kHigh`/`kLow`/`kClose`/`kVol`/`kTime`、`ema`/`mean`/`median`、`pct`/`safeDiv`/`clamp`
 
 判斷準則：
 - **策略規則本身**（進出場條件、停損停利、分批比例、風險參數）→ 幾乎一定要兩邊都改，讓 dashboard 顯示與 runner 行為一致。
@@ -45,7 +46,7 @@
   3. **滑動窗口連損暫停**（6h 內 3 筆虧損 → `pausedUntil` +6h）→ 只擋新開倉。
 - ⚠️ **個幣震盪閘門 `chopGateER`**（2026-11-27，預設 0.2）：`efficiencyRatio(closes)` 吃 97 個逐小時收盤、資料不足回 null（＝不擋）；`chopBlocked(er, cfg)` 在進場篩選擋（worker `eligibleEntrySignals`、HTML `paperTick`）。ER 的來源三處不同但須等價：worker `attachChopER`（掃到非 xyz 訊號才多抓 97 根 1H，OKX bar 寫 `1H`）、HTML 瀏覽器掃描（Binance 1H）、回測（HTML 內建回測與 harness 用 `erFrom15mRows`，15m 每 4 根取一）。`CHOP_ER_HOURS` 是純量常數，harness 另行抽取。**掃描路徑 subrequest：每批（2 檔）最多 +2**。
 - ⚠️ **早期保護 `earlyProtectLevels`**（2026-11-25 起全做多策略）：回傳 `{earlyTrigger, earlyLevel}`，pullback 固定 +3%/-1%，其餘以 R 計（`cfg.earlyProtectR`/`earlyProtectLevelR`）。**每個做多訊號出口都要掛上**——HTML 三處（`evaluateSignal` 主路徑、`volume_breakout_follow` impulse 路徑、`simulateTrade`），worker 兩處（同兩個 `evaluateSignal` 出口）。新增做多策略或新出口時漏掛＝該策略沒有早期保護、且與回測不同源。`stopPct` 必須傳**覆寫後**的實際停損寬度。被 harness 抽取，三份抽取清單（`backtest-strategies.mjs`、`verify-market-context.mjs`、`verify-intrabar-order.mjs`）都已加入。
-- ⚠️ **被 harness 抽取的函式新增依賴時**，要同步更新 `scripts/backtest-strategies.mjs` 的 NAMES 清單，否則回測會 ReferenceError（`repeatLossBlocked` 即為此類）。
+- ⚠️ **被 harness 抽取的函式新增依賴時**，要同步更新 `scripts/strategy-module.mjs` 的 names 清單（兩支回測共用），否則回測會 ReferenceError（`repeatLossBlocked` 即為此類）。
 - **資料抓取、掃描預算、KV/Queue、通知** → 通常只在 worker。
 - **畫面、圖表、PnL 分析頁** → 只在 HTML。
 

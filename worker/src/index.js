@@ -114,11 +114,17 @@ const DEFAULT_CFG = {
   allowShorts: true,
   // 個幣震盪閘門：訊號標的自身最近 96 小時 1H 收盤的 efficiency ratio（|淨變動| / 路徑長）< 此值
   // ＝該幣在震盪區間內來回，不追動能進場。0 = 關閉。只在掃到訊號時多抓 1 根 subrequest（每批 ≤2）。
+  // ⚠️ 2026-12-24 更正：下列「實盤 455 筆」數字含最多 1 小時的未來資料，乾淨重算後 8/04 起無鑑別力；
+  // Gate 全市場回測也無效（大型幣有效）。詳見 90-POSTMORTEM §12.2。
   // 依據 90-POSTMORTEM §11：OKX 120d harness 候選層 10.7R→59.3R、回撤 18.1%→9.6%，
   // 前段（多頭）30.4→38.2R、後段（空頭）-21.7→+21.1R，虛無百分位 ≥98%；
   // 實盤 455 筆（gate/okx）保留 +0.241R vs 擋掉 -0.132R，置換檢定 99.4%。代價：R≥3 尾巴 24→15 筆。
   // xyz（股票代幣）沒有驗證樣本，不套用。POST /control/config {"chopGateER": 0} 即時關閉。
   chopGateER: 0.2,
+  // 停用的策略（訊號照樣顯示、但不進場）。預設停「急拉回檔確認」：訊號後 24h 平均相對大盤 -3.5%（t=-5.3）、
+  // Binance 2025-12~2026-08 全市場 582 筆 -0.197R（t=-3.8、四個季度全負），停掉後 Binance／Gate／xyz 三樣本總 R 都變好。
+  // ⚠️ 反方證據：實盤 67 筆平均為正（樣本小，±0.2R 內）。設 [] 即恢復。見 90-POSTMORTEM §12。
+  disabledStrategies: ['impulse_pullback_reclaim'],
   scanLimit: 35,
   maxKlineScans: 16,
   scanBatchSize: COMPLETE_SCAN_BATCH_SIZE,
@@ -888,6 +894,8 @@ function applyConfig(state, body = {}) {
   if (typeof body.allowShorts === 'boolean') state.cfg.allowShorts = body.allowShorts;
   // 個幣震盪閘門：0 = 關閉
   if (Number.isFinite(Number(body.chopGateER))) state.cfg.chopGateER = clamp(Number(body.chopGateER), 0, 0.6);
+  // 停用策略清單：整組取代，未知名稱忽略；[] = 全部啟用
+  if (Array.isArray(body.disabledStrategies)) state.cfg.disabledStrategies = [...new Set(body.disabledStrategies.filter((key) => typeof key === 'string' && Object.hasOwn(LABELS, key)))];
   // Gate-only 掃描保留名額：可即時分階段放大（8→10）或退回 0，下一 tick 生效
   if (Number.isFinite(Number(body.gateScanMin))) state.cfg.gateScanMin = clamp(Math.round(Number(body.gateScanMin)), 0, 16);
 }
@@ -1023,7 +1031,9 @@ async function scanSignalPlanBatch(plan, cfg, batchSize, failOnError = true) {
         { ...cfg, minQuoteVolume: ticker.minQuoteVolume || cfg.minQuoteVolume },
       );
       next.successfulScanCount++;
+      // 停用的策略也照樣算 ER：重新啟用時，已在 state 裡的訊號才不會繞過震盪閘門
       if (sig && ticker.marketProvider !== 'xyz') await attachChopER(sig, ticker, cfg);
+      if (sig && strategyDisabled(sig.strategyKey, cfg)) sig.reasons = ['策略已停用，不進場', ...(sig.reasons || [])];
       if (sig) next.signals.push({
         ...sig,
         marketProvider: ticker.marketProvider,
@@ -1137,6 +1147,11 @@ function efficiencyRatio(closes) {
   return path > 0 ? Math.abs(h[h.length - 1] - h[0]) / path : 0;
 }
 
+// 停用策略（雙實作：HTML 同名函式；見 DEFAULT_CFG.disabledStrategies）
+function strategyDisabled(key, cfg) {
+  return Array.isArray(cfg?.disabledStrategies) && cfg.disabledStrategies.includes(key);
+}
+
 function chopBlocked(er, cfg) {
   const th = Number(cfg?.chopGateER || 0);
   return th > 0 && er != null && Number.isFinite(Number(er)) && Number(er) < th;
@@ -1178,6 +1193,7 @@ function eligibleEntrySignals(state, signals = state.signals) {
       && !stoppedRecent.has(baseAsset(sig.symbol))
       && !repeatLossBlocked(state.trades, sig.symbol, Date.now(), cfg)
       && !chopBlocked(sig.metrics?.er96, cfg)
+      && !strategyDisabled(sig.strategyKey, cfg)
       && sig.score >= cfg.paperMinScore
       && !(sig.strategyKey === 'narrative_momentum' && sig.score < cfg.paperMinScore + 8));
 }
